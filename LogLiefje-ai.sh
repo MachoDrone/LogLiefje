@@ -32,12 +32,6 @@ AI_REPORT=""
 REPORT_MARKER="===LOGLIEFJE_REPORT_START==="
 REPORT_END_MARKER="===LOGLIEFJE_REPORT_END==="
 
-# ------------- GitHub auth (do not change) -------------
-_gta1=$'\x67\x68\x6F'
-_gta2=$'\x5F\x4C\x49\x57\x49'
-_gta3="cNQusE9felM5EQ0qmi7rkrzcHl3SqlpF"
-GITHUB_TOKEN="${_gta1}${_gta2}${_gta3}"
-
 # ------------- ARGUMENT PARSING -------------
 TEST_MODE=false
 FORCE_CPU=false
@@ -237,7 +231,6 @@ else
         DOCKER_STDOUT=$(docker run --rm $GPU_FLAG $FORCE_CPU_ENV $NO_AI_ENV $LOG_SCOPE_ENV \
             -v "$(pwd)/mylog.txt:/input/mylogs.txt:ro" \
             -v logliefje-model-cache:/root/.ollama \
-            ${GITHUB_TOKEN:+-e GITHUB_TOKEN="$GITHUB_TOKEN"} \
             "$IMAGE_NAME")
         DOCKER_EXIT=$?
 
