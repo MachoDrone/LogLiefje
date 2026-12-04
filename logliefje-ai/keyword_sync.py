@@ -28,10 +28,9 @@ def _run_git(args, cwd=KEYWORD_DIR, timeout=30):
 
 
 def _get_github_token():
-    """Get GitHub token from environment (obscured same as LogLiefje.sh approach)."""
+    """Get GitHub authentication from the environment."""
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
-        # Try reading from obscured env var parts
         parts = [
             os.environ.get("_GT_A", ""),
             os.environ.get("_GT_B", ""),

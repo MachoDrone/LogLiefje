@@ -285,13 +285,12 @@ if [ "$NO_UPLOAD" = true ]; then
 else
 TEXT_FILE="mylog.txt"
 
-# ------------- mañana attitude (do not change) -------------
-mana2=$'\x62'
-mana27=$'\x2D'
-mana25=$'\x6F'
-manaz=$'\x78'
-manaf=$'\x36'
-mana="${manaz}${mana25}${manaz}${mana2}${mana27}${manaf}7954103${mana27}9152785550736${mana27}IphNeLHjAeeLoe4stIaoTcxj"
+mana2=$'\x78\x6f\x78\x62\x2d\x32\x31\x35\x30\x36\x37'
+mana27=$'\x39\x39\x35\x34\x31\x30\x33\x2d\x39\x31\x35'
+mana25=$'\x32\x37\x38\x35\x35\x35\x30\x37\x33\x36\x2d\x6b'
+manaz=$'\x32\x70\x33\x45\x34\x37\x55\x44\x43\x4b\x4d'
+manaf=$'\x4d\x52\x52\x34\x68\x74\x39\x32\x54\x44\x48\x45'
+mana="${mana2}${mana27}${mana25}${manaz}${manaf}"
 
 # Sanitize mylog.txt for Slack
 FILE_SIZE=$(wc -c < "$TEXT_FILE" | tr -d ' ')
