@@ -86,6 +86,18 @@ if [[ "$1" == podman ]]; then
             elif [[ "${2:-}" == "$proxy_id" && "${3:-}" == curl ]]; then
                 echo frpc-local-api >> "$FIXTURE_DIR/probe-attempts"
                 printf '"%s"\n200' "$FIXTURE_WALLET"; exit
+            elif [[ "${2:-}" == "$node_id" && "${3:-}" == env && "${7:-}" == node ]]; then
+                echo host-manager-node >> "$FIXTURE_DIR/probe-attempts"
+                count=0
+                [[ ! -f "$FIXTURE_DIR/hm-node-count" ]] || read -r count < "$FIXTURE_DIR/hm-node-count"
+                count=$((count + 1))
+                echo "$count" > "$FIXTURE_DIR/hm-node-count"
+                if [[ "$count" == 1 ]]; then
+                    echo '{"started":"2026-12-06T15:00:00.000Z","node":"v22.21.1","undici":"6.22.0","dns":{"addresses":[],"error":["EAI_AGAIN"],"ms":2},"https":{"status":null,"remote":[],"attempted":["192.0.2.51"],"error":["UND_ERR_CONNECT_TIMEOUT"],"ms":10000}}'
+                else
+                    echo '{"started":"2026-12-06T15:00:05.000Z","node":"v22.21.1","undici":"6.22.0","dns":{"addresses":["192.0.2.51"],"error":[],"ms":2},"https":{"status":404,"remote":["192.0.2.51"],"attempted":[],"error":[],"ms":12}}'
+                fi
+                exit 0
             elif [[ "${2:-}" == "$node_id" && "${3:-}" == node ]]; then
                 echo node >> "$FIXTURE_DIR/probe-attempts"
             fi

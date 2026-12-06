@@ -1,6 +1,30 @@
 #!/bin/bash
 #--use: bash <(wget -qO- https://raw.githubusercontent.com/MachoDrone/LogLiefje/refs/heads/main/LogLiefje.sh)
 # --cache-buster: bash <(wget -qO- "https://raw.githubusercontent.com/MachoDrone/LogLiefje/main/LogLiefje.sh?$(date +%s)")
+# Validate sampling options before installing dependencies or replacing the report.
+TEST_MODE=false
+NO_UPLOAD=false
+FULL_LOGS=false
+LL_NETWORK_SAMPLES=6
+LL_NETWORK_INTERVAL=5
+for arg in "$@"; do
+  case "$arg" in
+    --test)      TEST_MODE=true ;;
+    --no-upload) NO_UPLOAD=true ;;
+    --100)       FULL_LOGS=true ;;
+    --network-samples=*) LL_NETWORK_SAMPLES=${arg#*=} ;;
+    --network-interval=*) LL_NETWORK_INTERVAL=${arg#*=} ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+for value in "$LL_NETWORK_SAMPLES" "$LL_NETWORK_INTERVAL"; do
+  if [[ ! "$value" =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+    echo "--network-samples and --network-interval require integers from 1 to 30." >&2
+    exit 2
+  fi
+done
+export LL_NETWORK_SAMPLES LL_NETWORK_INTERVAL
+
 # ── Dependency check: install jq if missing ──────────────────────────────
 if ! command -v jq &>/dev/null; then
   echo "Installing jq (required for JSON parsing)..."
@@ -13,20 +37,8 @@ fi
 
 clear
 echo > mylog.txt
-echo "log collector v0.00.92" >> mylog.txt   # ← incremented
+echo "log collector v0.00.93" >> mylog.txt   # ← incremented
 cat mylog.txt
-
-# ------------- ARGUMENT PARSING -------------
-TEST_MODE=false
-NO_UPLOAD=false
-FULL_LOGS=false
-for arg in "$@"; do
-  case "$arg" in
-    --test)      TEST_MODE=true ;;
-    --no-upload) NO_UPLOAD=true ;;
-    --100)       FULL_LOGS=true ;;
-  esac
-done
 
 # ------------- CONFIG (DO NOT EDIT THESE) -------------
 if [ "$TEST_MODE" = true ]; then
@@ -310,6 +322,232 @@ FORMAT = r'{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}'
 LIST = ['ps', '-a', '--no-trunc', '--format', FORMAT]
 WALLET = r'[1-9A-HJ-NP-Za-km-z]{32,44}'
 Node = collections.namedtuple('Node', 'id name image state')
+MAX_MANAGER_WRAPPERS = 8
+MAX_MANAGER_NODES = 32
+
+
+# A separate child keeps a stalled libc resolver out of the reporting process.
+HOST_MANAGER_DNS = r"""
+# LogLiefje bounded Host Manager resolver
+import json, socket, time
+start = time.monotonic()
+try:
+    addresses = sorted({entry[4][0] for entry in socket.getaddrinfo(
+        'host-manager.k8s.prd.nos.ci', 443, type=socket.SOCK_STREAM)})
+    result = {'addresses': addresses[:16], 'error': []}
+except socket.gaierror as error:
+    names = {getattr(socket, name): name for name in dir(socket) if name.startswith('EAI_')}
+    result = {'addresses': [], 'error': [names.get(error.errno, 'DNS_ERROR')]}
+except Exception:
+    result = {'addresses': [], 'error': ['DNS_ERROR']}
+result['ms'] = int((time.monotonic() - start) * 1000)
+print(json.dumps(result))
+"""
+
+
+HOST_MANAGER_CHECKS = r"""
+const {lookup} = require('dns').promises;
+const {isIP} = require('net');
+const dc = require('diagnostics_channel');
+const host = 'host-manager.k8s.prd.nos.ci';
+const started = new Date().toISOString();
+const ipList = values => [...new Set(values.filter(x => typeof x === 'string' && isIP(x)))].slice(0,16);
+const code = value => typeof value === 'string' && /^(?:E[A-Z0-9_]{1,48}|UND_ERR_[A-Z0-9_]{1,40}|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|PROBE_TIMEOUT|DNS_TIMEOUT)$/.test(value) ? value : '';
+const remote = [], attempted = [];
+function errors(error) {
+  const codes = [], queue = [error], seen = new Set();
+  while(queue.length && seen.size < 16) {
+    const item = queue.shift();
+    if(!item || typeof item !== 'object' || seen.has(item)) continue;
+    seen.add(item);
+    if(code(item.code)) codes.push(item.code);
+    if(isIP(item.address || '')) attempted.push(item.address);
+    const match = typeof item.message === 'string' && /attempted addresses?: ([^)]+)/i.exec(item.message);
+    if(match) for(const address of match[1].matchAll(/(?:\[([0-9a-f:]+)\]|((?:\d{1,3}\.){3}\d{1,3})):\d+/gi))
+      attempted.push(address[1] || address[2]);
+    if(item.cause) queue.push(item.cause);
+    if(Array.isArray(item.errors)) queue.push(...item.errors.slice(0,16));
+  }
+  return [...new Set(codes)].slice(0,16);
+}
+dc.channel('undici:client:connected').subscribe(({socket, connectParams}) => {
+  if(connectParams && connectParams.hostname === host && socket && isIP(socket.remoteAddress || ''))
+    remote.push(socket.remoteAddress);
+});
+dc.channel('undici:client:connectError').subscribe(({error, connectParams}) => {
+  if(connectParams && connectParams.hostname === host) errors(error);
+});
+async function dnsProbe() {
+  const start = Date.now(); let timer;
+  try {
+    const rows = await Promise.race([lookup(host, {all:true}), new Promise((_,reject) => {
+      timer = setTimeout(() => reject({code:'DNS_TIMEOUT'}),3000);
+    })]);
+    const addresses=ipList(rows.map(x => x.address));
+    return {addresses,error:addresses.length ? [] : ['DNS_NO_ADDRESSES'],ms:Date.now()-start};
+  } catch(e) {const error=errors(e); return {addresses:[],error:error.length ? error : ['DNS_ERROR'],ms:Date.now()-start};}
+  finally {clearTimeout(timer);}
+}
+async function httpsProbe() {
+  const start = Date.now(), controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(),12000);
+  let status = null, error = [];
+  try {
+    if(typeof fetch !== 'function') error=['FETCH_UNAVAILABLE'];
+    else {
+      const response = await fetch('https://'+host+'/', {method:'GET',redirect:'manual',signal:controller.signal});
+      status=response.status;
+      if(response.body) response.body.cancel().catch(()=>{});
+    }
+  } catch(e) {
+    error=errors(e);
+    if(controller.signal.aborted) error.push('PROBE_TIMEOUT');
+    if(!error.length) error=['FETCH_ERROR'];
+  } finally {clearTimeout(timer);}
+  return {status,remote:ipList(remote),attempted:ipList(attempted),error,ms:Date.now()-start};
+}
+const hardStop = setTimeout(() => process.exit(124),13000);
+Promise.all([dnsProbe(),httpsProbe()]).then(([dns,https]) => {
+  const result={started,node:process.version,undici:process.versions.undici || 'unavailable',dns,https};
+  process.stdout.write(JSON.stringify(result),()=>{clearTimeout(hardStop);process.exit(0);});
+}).catch(()=>process.exit(1));
+"""
+
+
+def manager_utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
+
+
+def host_manager_host_sample():
+    started = manager_utc()
+    def dns_probe():
+        start = time.monotonic()
+        rc, raw = capture(['python3', '-c', HOST_MANAGER_DNS], seconds=4, size=4096)
+        if not rc:
+            try:
+                return json.loads(raw)
+            except ValueError:
+                pass
+        return {'addresses': [], 'error': ['DNS_TIMEOUT' if rc == 124 else 'DNS_UNAVAILABLE'],
+                'ms': int((time.monotonic()-start)*1000)}
+    def https_probe():
+        start = time.monotonic()
+        # -q/--disable is first: user curl config must not add auth, redirects or insecure TLS.
+        rc, raw = capture(['curl', '--disable', '--silent', '--show-error', '--noproxy', '*',
+                           '--proto', '=https', '--connect-timeout', '10', '--max-time', '12',
+                           '--max-filesize', '1024', '--output', '/dev/null', '--write-out',
+                           '%{http_code}\t%{remote_ip}\t%{time_total}', 'https://'+HOST_MANAGER+'/'],
+                          seconds=14, size=1024)
+        parts = raw.strip().split('\t')
+        status = int(parts[0]) if parts and re.fullmatch(r'[1-5][0-9]{2}', parts[0]) else None
+        remote = [parts[1]] if len(parts)>1 and valid_ip(parts[1]) else []
+        codes = {5:'CURL_PROXY_DNS_ERROR',6:'EAI_RESOLVE_FAILED',7:'CURL_CONNECT_ERROR',
+                 28:'PROBE_TIMEOUT',35:'CURL_TLS_ERROR',51:'CURL_TLS_VERIFY_ERROR',
+                 60:'CURL_TLS_VERIFY_ERROR',63:'CURL_BODY_LIMIT',124:'PROBE_TIMEOUT',127:'CURL_UNAVAILABLE'}
+        return {'status':status,'remote':remote,'attempted':[],
+                'error':[codes.get(rc,'CURL_ERROR')] if rc else [],
+                'ms':int((time.monotonic()-start)*1000)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        dns = pool.submit(dns_probe)
+        https = pool.submit(https_probe)
+        return {'started':started,'dns':dns.result(),'https':https.result()}
+
+
+def host_manager_node_sample(podman, node):
+    started = manager_utc()
+    start = time.monotonic()
+    # Fresh Node process: keep its bundled fetch, with TLS verification enabled and no startup hooks.
+    command = podman + ['exec', node.id, 'env', 'NODE_OPTIONS=', 'NODE_TLS_REJECT_UNAUTHORIZED=1',
+                       'NODE_USE_ENV_PROXY=0', 'node', '-e', HOST_MANAGER_CHECKS]
+    rc, raw = capture(command, seconds=14, size=8192)
+    if not rc:
+        try:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                return value
+        except ValueError:
+            pass
+    error = 'PROBE_TIMEOUT' if rc == 124 else 'PROBE_UNAVAILABLE'
+    elapsed = int((time.monotonic()-start)*1000)
+    return {'started':started,'dns':{'error':[error],'ms':elapsed},
+            'https':{'error':[error],'ms':elapsed}}
+
+
+def manager_sample_lines(value):
+    """Render only typed fields; never echo subprocess output or exception messages."""
+    value = value if isinstance(value, dict) else {}
+    started = value.get('started','')
+    started = started if isinstance(started,str) and time_ns(started) is not None else 'unavailable'
+    version = lambda v: v if isinstance(v,str) and re.fullmatch(r'v?\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9.]{1,30})?',v) else 'unavailable'
+    result = ['started UTC='+started+' Node='+version(value.get('node'))+' Undici='+version(value.get('undici'))]
+    for kind in ('dns','https'):
+        item = value.get(kind)
+        item = item if isinstance(item,dict) else {'error':['INVALID_PROBE_OUTPUT']}
+        ms = item.get('ms')
+        latency = str(ms) if type(ms) is int and 0 <= ms <= 60000 else 'unavailable'
+        codes = item.get('error',[])
+        codes = [x for x in codes[:16] if isinstance(x,str) and re.fullmatch(r'[A-Z][A-Z0-9_]{1,63}',x)] if isinstance(codes,list) else []
+        fields = []
+        for key in (('addresses',) if kind=='dns' else ('remote','attempted')):
+            ips = item.get(key,[])
+            ips = [x for x in ips[:16] if isinstance(x,str) and valid_ip(x)] if isinstance(ips,list) else []
+            fields.append(key+'='+(','.join(ips) or 'unavailable'))
+        status = item.get('status')
+        if kind=='https':
+            fields.insert(0,'HTTP='+str(status) if type(status) is int and 100<=status<=599 else 'HTTP=unavailable')
+            if type(status) is int and 100<=status<=599:
+                fields.append('HTTPS reached; endpoint health untested')
+            elif not codes:
+                codes.append('HTTPS_NO_RESPONSE')
+        elif not ips and not codes:
+            codes.append('DNS_NO_ADDRESSES')
+        fields.extend(['error='+(','.join(codes) or 'none'),latency+' ms'])
+        result.append(kind.upper()+': '+'; '.join(fields))
+    return result
+
+
+def host_manager_report(targets, samples=None, interval=None):
+    def setting(value, name, default):
+        try:
+            result = int(os.environ.get(name,default) if value is None else value)
+            return result if 1 <= result <= 30 else default
+        except (TypeError,ValueError):
+            return default
+    samples = setting(samples,'LL_NETWORK_SAMPLES',6)
+    interval = setting(interval,'LL_NETWORK_INTERVAL',5)
+    selected, seen = [], set()
+    for label, podman, node in targets:
+        identity = (tuple(podman),node.id)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if not running(node):
+            print('Host Manager '+label+': skipped (container '+node.state+')')
+        elif len(selected) < MAX_MANAGER_NODES:
+            selected.append((label,podman,node))
+        else:
+            print('Host Manager '+label+': skipped (32-node probe cap)')
+    print('Host Manager paired samples: https://'+HOST_MANAGER+'/; '+str(samples)+' rounds; minimum start interval '+str(interval)+' s')
+    print('Methods: host Python getaddrinfo + curl; container fresh Node dns.lookup + bundled fetch. TLS verified; no redirects/auth; bodies discarded.')
+    print('HTTP 404 means HTTPS reached, not Host Manager endpoint health. DNS results are independent lookups, not proof of HTTPS address selection.')
+    print('Remote/attempted IP unavailable means transport did not expose it. Native/systemd nodes are not discovered by this collector.')
+    last_start = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_MANAGER_NODES+1) as pool:
+        for number in range(1,samples+1):
+            if last_start is not None:
+                time.sleep(max(0,interval-(time.monotonic()-last_start)))
+            last_start = time.monotonic()
+            print('Host Manager round '+str(number)+' start UTC '+manager_utc())
+            jobs = [('HOST',pool.submit(host_manager_host_sample))]
+            jobs.extend((label,pool.submit(host_manager_node_sample,podman,node)) for label,podman,node in selected)
+            for label, job in jobs:
+                try:
+                    value = job.result()
+                except Exception:
+                    value = {'dns':{'error':['PROBE_UNAVAILABLE']},'https':{'error':['PROBE_UNAVAILABLE']}}
+                print('  round '+str(number)+' '+label)
+                for line in manager_sample_lines(value):
+                    print('    '+line)
 
 
 def safe_tool_error(raw, hosts):
@@ -785,10 +1023,28 @@ def report():
     print('Container DNS/API evidence (operator side) ' + stamp)
     if outers is None:
         print('Docker inventory unavailable; container checks skipped.')
+        host_manager_report([])
         return
     wrappers = [o for o in outers if image_is(o, 'podman')]
     if not wrappers:
         print('No Nosana Docker/Podman wrapper found; container checks skipped.')
+    if len(wrappers) > MAX_MANAGER_WRAPPERS:
+        print('Host Manager sampling inventory limited to 8 Nosana wrappers; '+str(len(wrappers)-MAX_MANAGER_WRAPPERS)+' additional wrappers skipped for sampling.')
+    manager_wrappers = wrappers[:MAX_MANAGER_WRAPPERS]
+    # Discover each wrapper once, before any FRPC work. All selected node samples
+    # share the same rounds with the host, including nodes without an FRPC route.
+    by_outer, targets = {}, []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_MANAGER_WRAPPERS) as pool:
+        jobs = [(outer,pool.submit(inventory,['docker','exec',outer.id,'podman']))
+                for outer in manager_wrappers if running(outer)]
+        for outer, job in jobs:
+            items = job.result()
+            by_outer[outer.id] = items
+            for node in items or []:
+                if image_is(node,'nosana-node'):
+                    label = 'NODE '+outer.name+'/'+node.name+' ['+node.id[:12]+']'
+                    targets.append((label,['docker','exec',outer.id,'podman'],node))
+    host_manager_report(targets)
     for outer in wrappers:
         print('Wrapper %s [%s] %s' % (outer.name, outer.id[:12], outer.state))
         if not running(outer):
@@ -796,7 +1052,7 @@ def report():
             continue
         outer_cmd = ['docker','exec',outer.id]
         podman = outer_cmd + ['podman']
-        items = inventory(podman)
+        items = by_outer[outer.id] if outer.id in by_outer else inventory(podman)
         if items is None:
             print('  Podman inventory unavailable; FRPC capture and checks skipped.')
             continue

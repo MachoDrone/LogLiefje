@@ -36,6 +36,14 @@ elif "https://slack.com/api/files.completeUploadExternal" in args:
     payload = json.loads(args[args.index("--data") + 1])
     observed("slack_complete", channel=payload["channel_id"])
     print(json.dumps({"ok": True, "files": [{"permalink": "https://fixture.invalid/F001"}]}))
+elif "https://host-manager.k8s.prd.nos.ci/" in args:
+    assert args[0] == "--disable"
+    assert "--location" not in args and "--insecure" not in args
+    assert args[args.index("--noproxy") + 1] == "*"
+    assert "--data" not in args and "--header" not in args
+    with (sandbox / "probe-attempts").open("a") as stream:
+        print("host-manager-https", file=stream)
+    print("404\t192.0.2.51\t0.012")
 elif any(arg.startswith("https://speed.cloudflare.com/") for arg in args):
     with (sandbox / "probe-attempts").open("a") as stream:
         print("bandwidth", file=stream)

@@ -36,6 +36,9 @@ def route(wallet, alias='nosana-node', server=SERVER):
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         self.mod = probe_module()
+        # These fixtures exercise the existing FRPC/route snapshot. The separate
+        # Host Manager suite owns repeated host probes and their transports.
+        self.mod['host_manager_report'] = lambda targets: None
         self.node = self.mod['Node']('b'*64,'nosana-node','docker.io/nosana/nosana-node:1.1.86','Up 19 hours')
         self.proxy = self.mod['Node']('c'*64,'frpc-api-'+WALLET_A,'nosana/frpc:v1.0.45','running')
 

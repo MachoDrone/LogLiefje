@@ -40,11 +40,20 @@ class EntrypointTest(unittest.TestCase):
     def commands(self):
         # An allowlist makes a missing fixture executable fail closed. In particular,
         # real curl, wget, DNS, sudo, Docker and Podman are never on the child's PATH.
-        for name in ("bash basename bc cut date dirname echo env head jq mktemp mv paste perl python3 "
+        for name in ("bash basename bc cut date dirname echo env head jq mktemp mv paste perl "
                      "realpath rm sed sort stat tail tac timeout tr truncate uniq wc xargs").split():
             exe = shutil.which(name)
             if exe:
                 (self.bin / name).symlink_to(exe)
+        # The new host resolver runs in a bounded Python child. Intercept that
+        # child while retaining the real interpreter for the embedded collector.
+        self.script("python3", '''
+if [[ "$1" == -c && "$2" == *'# LogLiefje bounded Host Manager resolver'* ]]; then
+    echo host-manager-dns >> "$FIXTURE_DIR/probe-attempts"
+    echo '{"addresses":["192.0.2.51"],"error":[],"ms":2}'
+    exit 0
+fi
+exec ''' + str(shutil.which("python3")) + ' "$@"')
         # Map hardware/system-file arguments to fixtures instead of host data.
         for name in ("awk", "cat", "grep", "ls", "od"):
             self.script(name, '''
@@ -133,7 +142,7 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         self.assertTrue(report.isascii(), "final report should be ASCII")
         self.assertTrue(b"\0" not in report, "binary NUL in report")
         expected = [
-            b"log collector v0.00.92",
+            b"log collector v0.00.93",
             b"FRPC-EARLIEST-RETAINED",
             b"FRPC-FIXTURE-EVIDENCE",
             b"RECENT-FIXTURE",
@@ -158,8 +167,18 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
             probe_order = probe_attempts.read_text().splitlines()
             first_bandwidth = probe_order.index("bandwidth")
             self.assertEqual(set(probe_order[:first_bandwidth]),
-                             {"frpc-local-api", "node", "dns-A", "dns-AAAA", "hosts-entry"})
+                             {"frpc-local-api", "node", "dns-A", "dns-AAAA", "hosts-entry",
+                              "host-manager-dns", "host-manager-https", "host-manager-node"})
             self.assertEqual(set(probe_order[first_bandwidth:]), {"bandwidth"})
+            self.assertIn(b"EAI_AGAIN", report)
+            self.assertIn(b"UND_ERR_CONNECT_TIMEOUT", report)
+            self.assertIn(b"HTTP=404", report)
+            self.assertIn(b"Node=v22.21.1 Undici=6.22.0", report)
+            samples = next((int(flag.split("=", 1)[1]) for flag in flags
+                            if flag.startswith("--network-samples=")), 6)
+            self.assertEqual(probe_order.count("host-manager-node"), samples)
+            self.assertEqual(probe_order.count("host-manager-https"), samples)
+            self.assertEqual(probe_order.count("host-manager-dns"), samples)
         for marker in expected:
             self.assertTrue(marker in report, f"missing report marker {marker!r}")
         self.assertTrue("No such file or directory" not in result.stderr, "missing fixture file or command")
@@ -183,7 +202,7 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         self.assertEqual(deliveries["slack_complete"]["channel"], "C09AX202QD7")
 
     def test_checkout_local_only_full_history(self):
-        report, stdout = self.launch(True, "--no-upload", "--100")
+        report, stdout = self.launch(True, "--no-upload", "--100", "--network-samples=2", "--network-interval=1")
         self.assertTrue(b"HISTORICAL-ONLY-FIXTURE" in report, "--100 omitted old data")
         self.assertIn("Log collection complete", stdout)
         self.assertEqual(self.events, [])
@@ -196,7 +215,7 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
 
     def test_slack_preview_size_and_test_channel(self):
         self.logs(padding=3300)
-        report, stdout = self.launch(False, "--test")
+        report, stdout = self.launch(False, "--test", "--network-samples=2", "--network-interval=1")
         deliveries = self.deliveries()
         self.assertIn("Both uploads OK", stdout)
         self.assertGreater(len(report), 500000)
@@ -207,9 +226,25 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
 
     def test_one_upload_failing_keeps_other_upload(self):
         self.environment["FIXTURE_UPLOAD_FAILURE"] = "litterbox"
-        _, stdout = self.launch(True)
+        _, stdout = self.launch(True, "--network-samples=2", "--network-interval=1")
         self.assertIn("Partial success", stdout)
         self.assertEqual(self.deliveries()["slack_complete"]["channel"], "C09AX202QD7")
+
+    def test_invalid_sampling_options_leave_report_and_dependencies_untouched(self):
+        cwd = self.sandbox / "invalid-options"
+        cwd.mkdir()
+        report = cwd / "mylog.txt"
+        report.write_text("existing report\n")
+        for flag in ("--network-samples=0", "--network-samples=31", "--network-samples=1.5",
+                     "--network-interval=0", "--network-interval=31", "--network-interval=abc",
+                     "--network-samples", "--network-interval=01"):
+            with self.subTest(flag=flag):
+                result = subprocess.run(["/bin/bash", str(ROOT / "LogLiefje.sh"), flag],
+                                        cwd=cwd, env=self.environment, capture_output=True,
+                                        text=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(report.read_text(), "existing report\n")
+                self.assertFalse((self.sandbox / "input/events.jsonl").exists())
 
 
 if __name__ == "__main__":

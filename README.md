@@ -8,6 +8,20 @@ bash <(wget -qO- https://raw.githubusercontent.com/MachoDrone/LogLiefje/refs/hea
 
 The standard command collects and uploads the report. Append `--no-upload` to keep the report local or `--test` to route the Slack upload to the test channel. The default node-log excerpt includes startup and the last 48 hours. Append `--100` to include older retained history, subject to the report size limit.
 
-On a Docker host running Nosana inside Podman, the collector takes a timestamped snapshot from the node and its matching API proxy before the host bandwidth test. Read the DNS and API results for each container alongside the retained FRPC log. A skipped check gives the reason. The per-node qualification timeline shows the decision and speeds printed by the node at each observation. The same measurement can appear in several evaluations.
+On a Docker host running Nosana inside Podman, the collector checks the node and its matching API proxy before the host bandwidth test. Read the DNS and API results for each container alongside the retained FRPC log. A skipped check gives the reason. The per-node qualification timeline shows the decision and speeds printed by the node at each observation. The same measurement can appear in several evaluations.
+
+Starting with v0.00.93, the report also samples Host Manager DNS and HTTPS from the host and every detected running Nosana node container. The default is **six rounds, at least five seconds apart**. Each round starts the host and container checks concurrently; a slow round finishes before the next begins. Run the collector while the problem is occurring. The sampling phase normally adds about 25–30 seconds, and can take about 90 seconds when connections time out; the rest of collection takes additional time.
+
+For a longer observation window, append these options to the same command:
+
+```bash
+bash <(wget -qO- "https://raw.githubusercontent.com/MachoDrone/LogLiefje/main/LogLiefje.sh?$(date +%s)") --network-samples=12 --network-interval=5
+```
+
+Both values accept integers from 1 to 30; the interval is seconds between round starts, with no overlapping rounds. Every sample retains its UTC timestamp, DNS addresses or error, HTTPS response status or transport error, and elapsed time. Failed samples remain visible even if later ones succeed. The container check records its Node.js and bundled Undici versions when available and uses a fresh Node process with `fetch`; the host uses the OS resolver and curl. These are different clients, and neither reproduces the running Nosana process's connection pool.
+
+The HTTPS probe makes an unauthenticated GET to `https://host-manager.k8s.prd.nos.ci/`, verifies TLS, bypasses proxy settings, follows no redirects, and discards the response body. **HTTP 404 means that request reached an HTTPS responder; it does not establish authenticated Host Manager endpoint health.** HTTP responses such as 403 or 503 are reported separately from DNS failures and connection timeouts. No wallet signature or Authorization header is sent by these probes. The host curl probe stops bodies larger than 1 KiB and retains `CURL_BODY_LIMIT` alongside any received HTTP status.
+
+Container sampling supports the Docker-wrapped Podman deployment discovered by this collector. Native/systemd and standalone Podman node discovery are not included. Missing tools, stopped containers and discovery limits produce explicit skipped/unavailable results; host samples can still run without a container match. Run on both affected hosts and identify whether they share one internet connection when forwarding the reports. `--no-upload` works with all sampling options.
 
 For each matched proxy, v0.00.92 shows the active node's IP addresses on their shared networks. It compares them with direct IPv4 and IPv6 DNS answers from inside FRPC, shows FRPC's normal lookup and any matching `/etc/hosts` entry, and checks that the HTTP response identifies the expected wallet. A successful HTTP check alongside `NXDOMAIN` and a matching hosts-file entry can explain why an API is reachable even when DNS has no record for the node.
