@@ -61,7 +61,7 @@ if [[ "$1" == - ]]; then
         echo 'Persistence socket: SOCKET_UNAVAILABLE'
         exit 0
     fi
-    exec ''' + str(shutil.which("python3")) + ''' - <<< "$payload"
+    exec ''' + str(shutil.which("python3")) + ''' "$@" <<< "$payload"
 fi
 exec ''' + str(shutil.which("python3")) + ' "$@"')
         # Map hardware/system-file arguments to fixtures instead of host data.
@@ -152,18 +152,22 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         result = subprocess.run(["/bin/bash", "-c", " ".join((command, *flags))],
                                 env=self.environment, cwd=cwd, input="fixture-user\ntest issue\n\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        self.assertIn("reading and cleaning", result.stdout)
+        self.assertIn("extracting qualification history", result.stdout)
+        self.assertIn("finalizing report", result.stdout)
         # Keep diagnostics free of possible authorization headers.
         self.assertEqual(result.returncode, 0, "collector did not exit successfully")
         report = (cwd / "mylog.txt").read_bytes()
         self.assertTrue(report.isascii(), "final report should be ASCII")
         self.assertTrue(b"\0" not in report, "binary NUL in report")
         expected = [
-            b"log collector v0.00.94",
+            b"log collector v0.00.95",
             b"FRPC-EARLIEST-RETAINED",
             b"FRPC-FIXTURE-EVIDENCE",
             b"RECENT-FIXTURE",
             b"First observed target: NVIDIA 5070 Community",
             b"Qualification timeline",
+            b"Node log coverage",
             b"average(download_mbps) >= 100",
             b"Host DNS nosana.com: OK 192.0.2.12",
             b"Host DNS nosana.io: FAILED (exit 2",
@@ -190,7 +194,13 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
             self.assertIn(b"UND_ERR_CONNECT_TIMEOUT", report)
             self.assertIn(b"HTTP=404", report)
             self.assertIn(b"Node=v22.21.1 Undici=6.22.0", report)
-            self.assertIn(b"END-COMPLETE-403-HTML", report)
+            self.assertTrue(b"END-COMPLETE-403-HTML" in report, "complete Host Manager error missing")
+            coverage = [json.loads(line) for line in report.decode().splitlines()
+                        if line.startswith('{') and '"section": "Node log coverage"' in line]
+            self.assertEqual(len(coverage), 1)
+            self.assertTrue(coverage[0]['complete'], coverage[0])
+            self.assertEqual(coverage[0]['initial_bytes'], (self.sandbox / 'input/node.log').stat().st_size)
+            self.assertEqual(coverage[0]['delivered_bytes'], coverage[0]['initial_bytes'])
             self.assertIn(b"Loaded driver: 595.99.02; installed module: 595.112.07", report)
             samples = next((int(flag.split("=", 1)[1]) for flag in flags
                             if flag.startswith("--network-samples=")), 6)

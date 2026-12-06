@@ -37,7 +37,7 @@ fi
 
 clear
 echo > mylog.txt
-echo "log collector v0.00.94" >> mylog.txt   # ← incremented
+echo "log collector v0.00.95" >> mylog.txt   # ← incremented
 cat mylog.txt
 
 # ------------- CONFIG (DO NOT EDIT THESE) -------------
@@ -91,6 +91,7 @@ if [ "$NO_UPLOAD" = false ]; then
   done
 fi
 
+collect_started=$SECONDS
 echo "Collecting logs..."
 
 # ================================================
@@ -295,6 +296,265 @@ _ll_write_retained_frpc_logs() {
   done <<< "$outers"
   [[ "$found" = true ]] || echo "No matching API proxy found in the running wrappers."
 }
+
+# BEGIN NODE LOG SCAN
+# Read one finite initial-size snapshot. Stdout is only raw log bytes; diagnostics use stderr/status.
+# Optional trailing budgets are for focused offline tests; production callers use 300/60/5 seconds.
+_ll_read_node_log() {
+  local outer=$1 path=$2 label=$3 status_file=$4
+  local total=${5:-300} stall=${6:-60} interval=${7:-5}
+  if [[ "$path" != /* ]]; then
+    printf '%s\n' '{"section":"Node log coverage","complete":false,"reason":"non-absolute-log-path","initial_bytes":null,"delivered_bytes":0,"read_exit":null}' > "$status_file"
+    printf 'Node log scan unavailable: non-absolute log path.\n' >&2
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    # No install and no unbounded cat: timeout also bounds a blocked stdout pipe in this fallback.
+    local meta mode size device inode mtime ctime rc started ended
+    if ! command -v timeout >/dev/null 2>&1 || [[ ! "$total" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$total" =~ ^[0.]+$ ]]; then
+      printf '%s\n' '{"section":"Node log coverage","complete":false,"reason":"bounded-reader-unavailable","initial_bytes":null,"delivered_bytes":null,"read_exit":null}' > "$status_file"
+      printf 'Node log scan unavailable: python3 or bounded fallback requirements missing.\n' >&2
+      return 1
+    fi
+    # Positional budgets may only shorten production limits.
+    if (( 10#${total%%.*} >= 300 )); then total=300; fi
+    started=$(date +%s)
+    printf 'Node log scan: python3 unavailable; bounded fallback, periodic bytes/stall/rotation checks unavailable.\n' >&2
+    meta=$(timeout -k 2 "$total" docker exec "$outer" timeout -k 2 8 stat -Lc '%f %s %d %i %Y %Z' -- "$path" 2>/dev/null)
+    rc=$?
+    read -r mode size device inode mtime ctime <<< "$meta"
+    if (( rc != 0 )) || [[ ! "$mode" =~ ^[0-9a-fA-F]+$ || ! "$size" =~ ^[0-9]+$ ]] || (( (16#$mode & 0170000) != 0100000 )); then
+      printf '{"section":"Node log coverage","complete":false,"reason":"stat-failed-or-not-regular","initial_bytes":null,"delivered_bytes":null,"read_exit":%d}\n' "$rc" > "$status_file"
+      printf 'Node log scan fallback incomplete: initial regular-file metadata unavailable.\n' >&2
+      return 1
+    fi
+    printf 'Node log scan fallback: reading initial %s bytes; total read limit %ss.\n' "$size" "$total" >&2
+    timeout -k 2 "$total" docker exec "$outer" timeout -k 2 "$total" head -c "$size" -- "$path"
+    rc=$?
+    ended=$(date +%s)
+    printf '{"section":"Node log coverage","complete":false,"reason":"python3-unavailable-coverage-unverified","initial_bytes":%s,"delivered_bytes":null,"read_exit":%d,"elapsed_seconds":%d,"periodic_progress_available":false}\n' "$size" "$rc" "$((ended-started))" > "$status_file"
+    printf 'Node log scan fallback ended: exit=%s, elapsed=%ss; delivered byte count/completeness unverified.\n' "$rc" "$((ended-started))" >&2
+    if (( rc == 124 || rc == 137 )); then return 124; fi
+    return 1
+  fi
+  python3 - "$outer" "$path" "$label" "$status_file" "$total" "$stall" "$interval" <<'LOGLIEFJE_NODE_SCAN_PY'
+import json
+import math
+import os
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+outer, path, label, status_path = sys.argv[1:5]
+started = time.monotonic()
+status = {'section': 'Node log coverage', 'complete': False, 'reason': 'not-started', 'initial_bytes': None,
+          'read_bytes': 0, 'delivered_bytes': 0, 'read_exit': None,
+          'initial_identity': None, 'final_identity': None, 'stderr_bytes': 0}
+label = ''.join(c for c in label if c.isprintable())[:160]
+proc = None
+old_stdout_flags = None
+
+def persist(reason, complete=False):
+    status.update(reason=reason, complete=complete,
+                  elapsed_seconds=round(time.monotonic()-started, 3))
+    with open(status_path, 'w', encoding='utf-8') as stream:
+        json.dump(status, stream, sort_keys=True)
+        stream.write('\n')
+
+def progress(note):
+    size = status['initial_bytes']
+    total_text = str(size) if size is not None else 'unknown'
+    print('Node log scan [%s]: %s/%s bytes delivered; %.1fs elapsed; %s' %
+          (label, status['delivered_bytes'], total_text, time.monotonic()-started, note),
+          file=sys.stderr, flush=True)
+
+def kill_reader():
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=.2)
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=.3)
+        except subprocess.TimeoutExpired:
+            pass
+
+def metadata(seconds):
+    # Numeric stat fields only; never read the file content during metadata checks.
+    args = ['docker', 'exec', outer, 'timeout', '-k', '2',
+            str(max(.1, seconds)), 'stat', '-Lc', '%f %s %d %i %Y %Z', '--', path]
+    task = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        raw, _ = task.communicate(timeout=max(.1, seconds))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(task.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        task.communicate(timeout=.3)
+        raise ValueError('stat-timeout')
+    if task.returncode != 0:
+        raise ValueError('stat-failed')
+    fields = raw.decode('ascii').strip().split()
+    if len(fields) != 6 or not all(x.isdigit() for x in fields[1:]):
+        raise ValueError('invalid-stat-output')
+    mode = int(fields[0], 16)
+    if not stat.S_ISREG(mode):
+        raise ValueError('not-regular-file')
+    return {'size': int(fields[1]), 'device': fields[2], 'inode': fields[3],
+            'mtime': fields[4], 'ctime': fields[5]}
+
+try:
+    total, stall, interval = [float(x) for x in sys.argv[5:8]]
+    if not all(math.isfinite(x) and x > 0 for x in (total, stall, interval)):
+        raise ValueError('invalid-budget')
+    total, stall, interval = min(total, 300), min(stall, 60), min(interval, 30)
+    status.update(total_limit_seconds=total, stall_limit_seconds=stall,
+                  progress_interval_seconds=interval, periodic_progress_available=True)
+    deadline = started + total
+    progress('checking initial regular-file size')
+    initial = metadata(min(8, max(.1, deadline-time.monotonic())))
+    status['initial_bytes'] = initial['size']
+    status['initial_identity'] = initial['device'] + ':' + initial['inode']
+    persist('reading')
+    progress('reading fixed initial-size snapshot')
+    if time.monotonic() >= deadline:
+        raise TimeoutError('total-timeout')
+    remaining = max(.1, deadline-time.monotonic())
+    proc = subprocess.Popen(['docker', 'exec', outer, 'timeout', '-k', '2',
+                             '%.3f' % remaining, 'head', '-c', str(initial['size']), '--', path],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    outfd = sys.stdout.fileno()
+    old_stdout_flags = os.get_blocking(outfd)
+    os.set_blocking(outfd, False)
+    selector = selectors.PollSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ, 'read')
+    selector.register(proc.stderr, selectors.EVENT_READ, 'stderr')
+    output_registered = False
+    input_registered = True
+    stdout_eof = stderr_eof = False
+    buffer = bytearray()
+    high_water = 262144
+    last_delivery = time.monotonic()
+    next_progress = last_delivery + interval
+    failure = None
+    while True:
+        now = time.monotonic()
+        if now >= next_progress:
+            progress('forwarding buffered data' if buffer else 'waiting for log bytes/reader exit')
+            next_progress = now + interval
+        if now >= deadline:
+            failure = 'total-timeout'
+            break
+        if now-last_delivery >= stall:
+            failure = 'stdout-backpressure-timeout' if buffer else 'read-stall-timeout'
+            break
+        if stdout_eof and stderr_eof and not buffer and proc.poll() is not None:
+            break
+        if buffer and not output_registered:
+            selector.register(outfd, selectors.EVENT_WRITE, 'write')
+            output_registered = True
+        elif not buffer and output_registered:
+            selector.unregister(outfd)
+            output_registered = False
+        if len(buffer) >= high_water and input_registered:
+            selector.unregister(proc.stdout)
+            input_registered = False
+        elif len(buffer) < high_water and not input_registered and not stdout_eof:
+            selector.register(proc.stdout, selectors.EVENT_READ, 'read')
+            input_registered = True
+        wait = max(0, min(.2, deadline-now, stall-(now-last_delivery), next_progress-now))
+        for key, _ in selector.select(wait):
+            if key.data == 'write':
+                try:
+                    count = os.write(outfd, buffer[:65536])
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    failure = 'downstream-closed'
+                    break
+                if count:
+                    del buffer[:count]
+                    status['delivered_bytes'] += count
+                    last_delivery = time.monotonic()
+            else:
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    if key.data == 'read':
+                        stdout_eof, input_registered = True, False
+                    else:
+                        stderr_eof = True
+                    continue
+                if key.data == 'stderr':
+                    status['stderr_bytes'] += len(chunk)
+                else:
+                    status['read_bytes'] += len(chunk)
+                    room = max(0, initial['size']-status['delivered_bytes']-len(buffer))
+                    buffer.extend(chunk[:room])
+                    if len(chunk) > room:
+                        failure = 'reader-exceeded-snapshot'
+                        break
+        if failure:
+            break
+    selector.close()
+    if failure:
+        kill_reader()
+    status['read_exit'] = proc.poll()
+    status['buffered_bytes_not_delivered'] = len(buffer)
+    if not failure and status['read_exit'] != 0:
+        failure = 'reader-nonzero-exit'
+    if not failure and status['delivered_bytes'] != initial['size']:
+        failure = 'short-read'
+    if not failure:
+        try:
+            final = metadata(min(3, max(.1, deadline-time.monotonic())))
+            status['final_identity'] = final['device'] + ':' + final['inode']
+            status['final_size'] = final['size']
+            if status['final_identity'] != status['initial_identity']:
+                failure = 'log-rotated-during-read'
+            elif final['size'] < initial['size']:
+                failure = 'log-shrank-during-read'
+            elif final['size'] == initial['size'] and (final['mtime'], final['ctime']) != (initial['mtime'], initial['ctime']):
+                failure = 'log-modified-during-read'
+            elif final['size'] > initial['size']:
+                status['appended_bytes_not_in_snapshot'] = final['size']-initial['size']
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            failure = 'final-metadata-unavailable'
+    persist(failure or 'initial-snapshot-complete', not failure)
+    progress(failure or 'initial snapshot complete; later appended bytes excluded')
+    sys.exit(124 if failure and 'timeout' in failure else (1 if failure else 0))
+except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
+    kill_reader()
+    reason = str(error) if str(error) in {'invalid-budget', 'stat-timeout', 'stat-failed', 'invalid-stat-output', 'not-regular-file', 'total-timeout'} else 'reader-unavailable'
+    if proc is not None:
+        status['read_exit'] = proc.poll()
+    try:
+        persist(reason)
+    except OSError:
+        print('Node log scan status could not be written.', file=sys.stderr)
+    progress(reason)
+    sys.exit(124 if 'timeout' in reason else 1)
+finally:
+    if old_stdout_flags is not None:
+        os.set_blocking(sys.stdout.fileno(), old_stdout_flags)
+LOGLIEFJE_NODE_SCAN_PY
+}
+# END NODE LOG SCAN
 
 # BEGIN HOST MANAGER ERROR CAPTURE
 # Mirror the one raw node-log stream; save selected errors before normal line/report trimming.
@@ -1996,8 +2256,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 printf '\n========================================================================\nPRIORITY DRIVER AND HOST MANAGER DIAGNOSTICS\n========================================================================\n' > "$report_work/priority.txt"
 # Capture reachability before scanning large logs or measuring host bandwidth.
+printf '  checking network connections (%s rounds, at least %ss apart)...\n' "$LL_NETWORK_SAMPLES" "$LL_NETWORK_INTERVAL"
 _ll_container_network_report > "$report_work/network.txt"
+printf '  checking NVIDIA driver, socket and update history (elapsed %ss)...\n' "$((SECONDS - collect_started))"
 _ll_nvidia_diagnostics >> "$report_work/priority.txt"
+printf '  collecting tunnel logs (elapsed %ss; up to 60s per log)...\n' "$((SECONDS - collect_started))"
 _ll_write_retained_frpc_logs "$report_work/frpc.log" >> "$report_work/network.txt"
 log_cutoff=""
 if [ "$FULL_LOGS" = false ]; then
@@ -2013,19 +2276,26 @@ if [ "$NUM_LOG_CONTAINERS" -gt 0 ]; then
   _total_all=0
   _pass=0
 
+  # Keep these local processing stages finite as well as the raw Docker read.
+  export -f _qualification_report _retain_recent_node_log
   # ── Single scan: clean once to temp file, count from temp ──────────────
   for _pair in "${NODE_PAIRS[@]}"; do
     IFS='|' read -r _outer _inner _logpath <<< "$_pair"
     _label="[${_outer}] ${_inner}"
     _pass=$((_pass + 1))
-    printf "  scanning %s (%d/%d)...\r" "$_label" "$_pass" "$NUM_LOG_CONTAINERS"
+    printf '  reading and cleaning %s (%d/%d; read limit 300s, no-progress limit 60s)...\n' "$_label" "$_pass" "$NUM_LOG_CONTAINERS"
+    _scan_started=$SECONDS
+    _scan_report="$report_work/scan-$_pass.txt"
     _tmplog="$report_work/node-$_pass.log"
     if (( _pass <= 32 )); then
-      docker exec "$_outer" cat "$_logpath" 2>/dev/null | \
+      _ll_read_node_log "$_outer" "$_logpath" "$_label" "$_scan_report" | \
         _ll_capture_host_manager_errors "$report_work/hm-error-$_pass.txt" "$_outer/$_inner" | \
         _clean_docker_log | _dedup_consecutive > "$_tmplog"
       _scan_status=("${PIPESTATUS[@]}")
       _read_status=${_scan_status[0]}
+      if (( _scan_status[1] != 0 || _scan_status[2] > 1 || _scan_status[3] != 0 )); then
+        printf '\nNode log processing incomplete for %s: capture=%s cleaner=%s dedup=%s.\n' "$_label" "${_scan_status[1]}" "${_scan_status[2]}" "${_scan_status[3]}" >> "$report_work/priority.txt"
+      fi
       printf '\n' >> "$report_work/priority.txt"
       if [[ -f "$report_work/hm-error-$_pass.txt" ]]; then
         cat "$report_work/hm-error-$_pass.txt" >> "$report_work/priority.txt"
@@ -2035,33 +2305,49 @@ if [ "$NUM_LOG_CONTAINERS" -gt 0 ]; then
           "$_read_status" "${_scan_status[1]}" >> "$report_work/priority.txt"
       fi
     else
-      docker exec "$_outer" cat "$_logpath" 2>/dev/null | _clean_docker_log | _dedup_consecutive > "$_tmplog"
-      _read_status=${PIPESTATUS[0]}
+      _ll_read_node_log "$_outer" "$_logpath" "$_label" "$_scan_report" | _clean_docker_log | _dedup_consecutive > "$_tmplog"
+      _scan_status=("${PIPESTATUS[@]}")
+      _read_status=${_scan_status[0]}
+      if (( _scan_status[1] > 1 || _scan_status[2] != 0 )); then
+        printf '\nNode log processing incomplete for %s: cleaner=%s dedup=%s.\n' "$_label" "${_scan_status[1]}" "${_scan_status[2]}" >> "$report_work/priority.txt"
+      fi
       if (( _pass == 33 )); then
         printf '\nHost Manager priority capture cap32 reached; further nodes retain ordinary log coverage only.\n' >> "$report_work/priority.txt"
       fi
     fi
+    printf '\nNode log coverage: %s\n' "$_label" >> "$report_work/priority.txt"
+    if [[ -s "$_scan_report" ]]; then
+      cat "$_scan_report" >> "$report_work/priority.txt"
+    else
+      printf '\nNode log coverage unavailable: %s (read exit %s).\n' "$_label" "$_read_status" >> "$report_work/priority.txt"
+    fi
+    printf '  extracting qualification history for %s (elapsed %ss; limit 60s)...\n' "$_label" "$((SECONDS - _scan_started))"
     QUALIFICATION_REPORTS[$_pair]="$report_work/qualification-$_pass.txt"
-    if ! _qualification_report "$_tmplog" "$log_cutoff" > "${QUALIFICATION_REPORTS[$_pair]}"; then
+    if ! timeout -k 2 60 bash -c '_qualification_report "$1" "$2"' _ "$_tmplog" "$log_cutoff" > "${QUALIFICATION_REPORTS[$_pair]}"; then
       printf '%s\n' 'First observed target: unavailable' 'Last observed target: unavailable' \
         'First legacy recommendation: unavailable' 'Last legacy recommendation: unavailable' \
-        'Qualification timeline unavailable: could not process the retained node log.' > "${QUALIFICATION_REPORTS[$_pair]}"
+        'Qualification timeline unavailable: processing failed or exceeded the 60s limit.' > "${QUALIFICATION_REPORTS[$_pair]}"
     fi
     if (( _read_status != 0 )); then
-      printf 'Node log read incomplete (docker exit %d).\n' "$_read_status" >> "${QUALIFICATION_REPORTS[$_pair]}"
+      printf 'Node log read incomplete (collector read exit %d).\n' "$_read_status" >> "${QUALIFICATION_REPORTS[$_pair]}"
     fi
     if [[ -n "$log_cutoff" ]]; then
-      _retain_recent_node_log "$_tmplog" "$log_cutoff"
+      printf '  selecting the last 48 hours for %s (elapsed %ss; limit 60s)...\n' "$_label" "$((SECONDS - _scan_started))"
+      if ! timeout -k 2 60 bash -c '_retain_recent_node_log "$1" "$2"' _ "$_tmplog" "$log_cutoff"; then
+        printf '48-hour filtering failed or exceeded 60s for %s; keeping the collected log without date filtering.\n' "$_label" >> "$report_work/priority.txt"
+        rm -f -- "$_tmplog.recent"
+      fi
     fi
     LOG_TMPFILES[$_pair]="$_tmplog"
     LOG_TOTAL_LINES[$_pair]=$(wc -l < "$_tmplog")
     _total_all=$((_total_all + LOG_TOTAL_LINES[$_pair]))
   done
-  printf "  scan complete: %d useful lines across %d containers              \n" "$_total_all" "$NUM_LOG_CONTAINERS"
+  printf "  log scan finished: %d useful lines across %d containers (elapsed %ss)\n" "$_total_all" "$NUM_LOG_CONTAINERS" "$((SECONDS - collect_started))"
 
 fi
 
 #--- THE WALLET, MARKET RECOMMENDATIONS, AND LIVE BALANCES ---
+printf '  reading wallet summaries and balances (elapsed %ss)...\n' "$((SECONDS - collect_started))"
 NOS_MINT="nosXBVoaCTtYdLvKY6Csb4AC8JCdQKKAaWYtx2ZMoo7"
 SOLANA_RPC="https://api.mainnet-beta.solana.com"
 
@@ -2083,15 +2369,15 @@ else
     IFS='|' read -r _outer _inner _logpath <<< "$_pair"
     _label="[${_outer}] ${_inner}"
 
-    # ── Wallet from log (grep first match directly — no podman call) ──
-    w="$(docker exec "$_outer" grep -m1 'Wallet:' "$_logpath" 2>/dev/null | _strip_ansi \
+    # ── Reuse the collected log; do not scan the live file a second time. ──
+    w="$(grep -m1 'Wallet:' "${LOG_TMPFILES[$_pair]}" 2>/dev/null | _strip_ansi \
        | awk '{print $NF}' | tr -cd '1-9A-HJ-NP-Za-km-z')"
     [ -z "$w" ] && w="N/A"
 
     # Collect containers per wallet (dedup)
     if [ -z "${W_CTRS[$w]+x}" ]; then
       W_CTRS[$w]="$_label"; W_ORD+=("$w")
-      W_OUTER[$w]="$_outer"; W_LOGPATH[$w]="$_logpath"
+      W_OUTER[$w]="$_outer"; W_LOGPATH[$w]="${LOG_TMPFILES[$_pair]}"
     else
       W_CTRS[$w]="${W_CTRS[$w]}, $_label"
     fi
@@ -2130,7 +2416,7 @@ else
       fi
 
       # ── Staked NOS: parse from node startup log if shown ──
-      stk="$(docker exec "${W_OUTER[$w]}" head -n 50 "${W_LOGPATH[$w]}" 2>/dev/null | _strip_ansi \
+      stk="$(head -n 50 "${W_LOGPATH[$w]}" 2>/dev/null | _strip_ansi \
            | awk '/[Ss]take[d]?:/{v=$NF; gsub(/[^0-9.]/,"",v); if(v+0>0){print v; exit}}')"
       [ -n "$stk" ] && stk_disp="${stk} NOS"
     fi
@@ -2142,6 +2428,7 @@ fi
 
 echo "" >> mylog.txt
 
+printf '  collecting system and GPU details (elapsed %ss)...\n' "$((SECONDS - collect_started))"
 #--- BEGIN POWER CALCS ---
 is_num() {
   [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
@@ -2387,6 +2674,7 @@ printf "Mem:     %-8s %-7s %-7s %-8s %-7s %-8s\n" $(free -h | awk '/Mem:/ {print
 printf "Swap:    %-8s %-7s %-8s\n" $(free -h | awk '/Swap:/ {print $2, $3, $4}') && \
 echo "Negotiated Link Speed: $(INTERFACE=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $5}' | head -n1) && [ -n "$INTERFACE" ] && ethtool "$INTERFACE" 2>/dev/null | grep -i "Speed:" | awk '{print $2}' || echo "N/A")" && \
 _host_dns_report && \
+printf '  measuring internet download/upload speed (elapsed %ss)...\n' "$((SECONDS - collect_started))" >&2 && \
 printf "%-120s <--typical single TCP connection (real-world use)\n" "Bandwidth (single-stream): Down: $(DL=$(curl -s -o /dev/null -w '%{speed_download}' https://speed.cloudflare.com/__down?bytes=50000000); echo "$DL" | awk '{printf "%.0f Mbps", $1*8/1000000}') | Up: $(UL=$(dd if=/dev/zero bs=1M count=25 2>/dev/null | curl -s -o /dev/null -w '%{speed_upload}' --data-binary @- https://speed.cloudflare.com/__up); echo "$UL" | awk '{printf "%.0f Mbps", $1*8/1000000}') (multi-stream tools like Ookla will show higher)" && \
 echo "Firewall: $( (ufw status 2>/dev/null | head -n1 | grep -q "Status:" && ufw status | head -n1) || echo "n/a")" && \
 echo "Nearest Solana RPC Latency: $(curl -s --max-time 5 -w "%{time_total}" -o /dev/null https://api.mainnet-beta.solana.com | awk '{printf "%.0f ms", $1*1000}' || echo "N/A")" && \
@@ -2681,7 +2969,7 @@ if [ "$NUM_LOG_CONTAINERS" -gt 0 ]; then
       [ "$_shown" -gt "${LOG_TOTAL_LINES[$_pair]}" ] && _shown="${LOG_TOTAL_LINES[$_pair]}"
       _omitted=$((LOG_TOTAL_LINES[$_pair] - _shown))
       if [ "$_omitted" -eq 0 ]; then
-        _trim_note="100% OF LOG"
+        _trim_note="100% OF RETAINED CLEANED EXCERPT; see node log coverage"
       else
         _trim_note="${_omitted} lines omitted"
       fi
@@ -2699,6 +2987,7 @@ if [ "$NUM_LOG_CONTAINERS" -gt 0 ]; then
 fi
 #--- END NOSANA NODE LOG TAILS ---
 
+printf '  finalizing report (elapsed %ss)...\n' "$((SECONDS - collect_started))"
 # ── Sanitize: strip control bytes + non-ASCII → pure 7-bit ASCII ─────────
 # (done before --no-upload exit so callers get a clean file too)
 perl -CSDA -pi -e '
@@ -2748,13 +3037,14 @@ fi
 
 # ── --no-upload: stop here, caller handles upload ────────────────────────
 if [ "$NO_UPLOAD" = true ]; then
-    echo "Log collection complete (--no-upload mode)."
+    printf 'Log collection complete (--no-upload mode; elapsed %ss).\n' "$((SECONDS - collect_started))"
     exit 0
 fi
 
 # ================================================
 # === UPLOAD AND DISPLAY =========================
 # ================================================
+printf '  uploading completed report (collection elapsed %ss)...\n' "$((SECONDS - collect_started))"
 TEXT_FILE="mylog.txt"   # ← must exist
 
 mana2=$'\x78\x6f\x78\x62\x2d\x32\x31\x35\x30\x36\x37'
