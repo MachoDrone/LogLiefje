@@ -161,7 +161,7 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         self.assertTrue(report.isascii(), "final report should be ASCII")
         self.assertTrue(b"\0" not in report, "binary NUL in report")
         expected = [
-            b"log collector v0.00.95",
+            b"log collector v0.00.96",
             b"FRPC-EARLIEST-RETAINED",
             b"FRPC-FIXTURE-EVIDENCE",
             b"RECENT-FIXTURE",

@@ -37,7 +37,7 @@ fi
 
 clear
 echo > mylog.txt
-echo "log collector v0.00.95" >> mylog.txt   # ← incremented
+echo "log collector v0.00.96" >> mylog.txt   # ← incremented
 cat mylog.txt
 
 # ------------- CONFIG (DO NOT EDIT THESE) -------------
@@ -59,9 +59,9 @@ if [ "$NO_UPLOAD" = false ]; then
   fi
 
   if [[ -n "$SAVED_NAME" ]]; then
-      printf "\033[1;34mEnter Discord Name for support reference [%s]: \033[0m" "$SAVED_NAME"
+      printf "\033[1;34mEnter YOUR Discord Name for support reference [%s]: \033[0m" "$SAVED_NAME"
   else
-      printf "\033[1;34mEnter Discord Name for support reference: \033[0m"
+      printf "\033[1;34mEnter YOUR Discord Name for support reference: \033[0m"
   fi
   read -r DISCORD_NAME
 
@@ -1053,7 +1053,7 @@ def package_history(text, cutoff):
 
 
 LOG_LIST = r'''for p in /var/log/apt/history.log /var/log/apt/history.log.[0-9]* /var/log/dpkg.log /var/log/dpkg.log.[0-9]*; do
-[ -f "$p" ] && printf '%s\n' "$p"
+if [ -f "$p" ]; then printf '%s\n' "$p" || exit; fi
 done'''
 
 

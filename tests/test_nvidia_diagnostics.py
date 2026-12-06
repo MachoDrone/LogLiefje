@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -103,6 +104,18 @@ containerEdits:
         result = self.mod['run_capture'](['/not/a/real/diagnostic-command'])
         self.assertNotEqual(result['rc'], 0)
         self.assertTrue(result['out'])
+
+    def test_history_inventory_succeeds_without_optional_rotations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'apt').mkdir()
+            expected = [root / 'apt/history.log', root / 'dpkg.log']
+            for path in expected:
+                path.write_text('fixture history\n')
+            command = self.mod['LOG_LIST'].replace('/var/log/', str(root) + '/')
+            result = subprocess.run(['sh', '-c', command], capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.stdout.splitlines(), [str(path) for path in expected])
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_update_history_preserves_dates_versions_and_unattended_attribution(self):
         history = '''Start-Date: 2026-12-01  06:00:00
