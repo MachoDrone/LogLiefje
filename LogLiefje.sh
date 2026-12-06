@@ -37,7 +37,7 @@ fi
 
 clear
 echo > mylog.txt
-echo "log collector v0.00.93" >> mylog.txt   # ← incremented
+echo "log collector v0.00.94" >> mylog.txt   # ← incremented
 cat mylog.txt
 
 # ------------- CONFIG (DO NOT EDIT THESE) -------------
@@ -295,6 +295,592 @@ _ll_write_retained_frpc_logs() {
   done <<< "$outers"
   [[ "$found" = true ]] || echo "No matching API proxy found in the running wrappers."
 }
+
+# BEGIN HOST MANAGER ERROR CAPTURE
+# Mirror the one raw node-log stream; save selected errors before normal line/report trimming.
+# Usage: raw_log | _ll_capture_host_manager_errors REPORT_PATH 'outer/inner' | existing_cleaner
+_ll_capture_host_manager_errors() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'Host Manager error capture unavailable: python3 missing. Node: %s\n' "$2" > "$1"
+    cat
+    return
+  fi
+  python3 -c "$(cat <<'LOGLIEFJE_HM_ERRORS_PY'
+import datetime
+import re
+import sys
+
+LIMIT = 65536
+ISO = r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})'
+CRI = re.compile(r'^(' + ISO + r')\s+(?:stdout|stderr)\s+([PF])\s?(.*)$', re.S)
+ANSI = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]')
+WALLET = re.compile(r'\bWallet:\s*([1-9A-HJ-NP-Za-km-z]{32,44})(?![1-9A-HJ-NP-Za-km-z])')
+HEARTBEAT = re.compile(r'\b(?:Error sending heartbeat|Ping failed)\s*:', re.I)
+MARKET = re.compile(r'\bError requesting market\s*:', re.I)
+BANNER = re.compile(r'^\s*={6,}\s*ERROR\s*={6,}\s*$')
+SEPARATOR = re.compile(r'^\s*={6,}\s*$')
+BOUNDARY = re.compile(r'^\s*(?:[\u2500-\u257f]{6,}|Get support in our Discord|https://nosana\.com/discord|Node will restart\b|(?:[\u2800-\u28ff]\s*)?(?:RESTARTING|STARTING|RUNNING JOB|QUEUED)\b)', re.I)
+
+def utc_stamp(value):
+    if not value or value.endswith('Z'):
+        return value or 'unavailable in source'
+    try:
+        return datetime.datetime.fromisoformat(value).astimezone(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+    except ValueError:
+        return 'unavailable; source timestamp=' + value
+
+def plain(value):
+    return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', ANSI.sub('', value))
+
+def sanitize(value):
+    # JSON.stringify often puts a whole HTML response on one escaped line.
+    value = plain(value).replace('\\r\\n', '\n').replace('\\n', '\n').replace('\\r', '\n').replace('\\"', '"')
+    value = re.sub(r'-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|\Z)', '[REDACTED PEM]', value)
+    value = re.sub(r'(?im)\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*["\x27]?\s*[:=][^\n]*(?:\n[ \t]+[^\n]*)*', '[REDACTED sensitive header]', value)
+    value = re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer [REDACTED]', value)
+    value = re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1[REDACTED]@', value)
+    # Any URL query is unnecessary for endpoint/HTTP diagnosis; never retain signed URLs.
+    value = re.sub(r'(https?://[^\s?"<>]+)\?[^\s"<>]*', r'\1?[REDACTED query]', value)
+    value = re.sub(r'(/[^\s?"<>]*)\?[^\s"<>]*', r'\1?[REDACTED query]', value)
+    sensitive = r'(?:password|passwd|token|access[_-]?token|refresh[_-]?token|secret|client[_-]?secret|api[_-]?key|private[_-]?key|mnemonic|seed|signature)'
+    value = re.sub(r'(?is)(\b' + sensitive + r'\b["\x27]?\s*[:=]\s*)(?:"[^"]*(?:"|\Z)|\x27[^\x27]*(?:\x27|\Z)|\[[^\]]*(?:\]|\Z)|[^\s,;<>]+)', r'\1[REDACTED]', value)
+    return value
+
+class Capture:
+    def __init__(self):
+        self.wallet = None
+        self.context = []
+        self.context_stamp = None
+        self.active = None
+        self.latest = {}
+        self.logical = ''
+        self.logical_stamp = None
+        self.logical_truncated = False
+        self.stream_truncated = False
+
+    def finish(self, end):
+        if self.active is not None:
+            self.active['end'] = end
+            self.latest[self.active['kind']] = self.active
+            self.active = None
+
+    def append(self, line, truncated=False):
+        block = self.active
+        if block is None:
+            return
+        encoded = (line + '\n').encode('utf-8')
+        room = LIMIT - block['size']
+        if len(encoded) > room:
+            block['truncated'] = True
+        if room > 0:
+            kept = encoded[:room].decode('utf-8', 'ignore')
+            block['lines'].append(kept)
+            block['size'] += len(kept.encode('utf-8'))
+        block['truncated'] |= truncated
+
+    def line(self, raw, stamp, truncated=False):
+        line = plain(raw)
+        wallet = WALLET.search(line)
+        if wallet:
+            self.finish('next wallet startup')
+            self.wallet = wallet.group(1)
+            self.context = []
+            self.context_stamp = None
+        if BANNER.match(line):
+            self.finish('next error block')
+            self.context = [line]
+            self.context_stamp = stamp
+            return
+        timestamp = re.match(r'^\s*Timestamp:\s*(' + ISO + r')\s*$', line)
+        if self.context and timestamp:
+            self.context_stamp = timestamp.group(1)
+        kind = 'market-request' if MARKET.search(line) else ('heartbeat' if HEARTBEAT.search(line) else None)
+        if kind:
+            self.finish('next Host Manager error')
+            self.active = {'kind': kind, 'wallet': self.wallet, 'stamp': stamp or self.context_stamp,
+                           'lines': [], 'size': 0, 'truncated': False}
+            for preceding in self.context:
+                self.append(preceding)
+            self.context = []
+            self.context_stamp = None
+            self.append(line, truncated)
+            return
+        if self.active is not None:
+            if BOUNDARY.match(line):
+                self.finish('next application status')
+            else:
+                self.append(line, truncated)
+                if SEPARATOR.match(line):
+                    self.finish('error block delimiter')
+        elif self.context:
+            if len(self.context) < 6 and sum(map(len, self.context)) + len(line) <= 4096:
+                self.context.append(line)
+            else:
+                self.context = []
+                self.context_stamp = None
+
+    def frame(self, raw, oversized=False):
+        text = raw.decode('utf-8', 'replace')
+        match = CRI.match(text)
+        stamp, partial, payload = (match.group(1), match.group(2) == 'P', match.group(3)) if match else (None, False, text)
+        if self.logical_stamp is None:
+            self.logical_stamp = stamp
+        # A CR is a terminal redraw boundary. CRLF is one newline, not a spurious frame.
+        pieces = payload.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+        for index, piece in enumerate(pieces):
+            room = LIMIT - len(self.logical.encode('utf-8'))
+            data = piece.encode('utf-8')
+            self.logical += data[:max(0, room)].decode('utf-8', 'ignore')
+            self.logical_truncated |= oversized or len(data) > room
+            if index < len(pieces)-1 or not partial:
+                self.line(self.logical, self.logical_stamp, self.logical_truncated)
+                self.logical, self.logical_stamp, self.logical_truncated = '', stamp, False
+        if not self.logical:
+            self.logical_stamp = None
+
+    def report(self, label):
+        if self.logical:
+            self.line(self.logical, self.logical_stamp, True)
+        self.finish('end of retained log; block may be incomplete')
+        parts = ['Host Manager error excerpts (latest per kind; local retained logs)',
+                 'Node: ' + sanitize(label).replace('\n', ' ')[:512],
+                 'Captured UTC: ' + datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+                 'No authenticated request was replayed. The excerpt is diagnostic, not a cause determination.']
+        if not self.latest:
+            parts.append('No heartbeat or market-request error observed in the retained input.')
+        for kind, block in self.latest.items():
+            parts += ['', '--- ' + kind + ' ---',
+                      'Wallet: ' + (block['wallet'] or 'unavailable; use node label above'),
+                      'Observed UTC: ' + utc_stamp(block['stamp']),
+                      'Boundary: ' + block['end']]
+            body = sanitize(''.join(block['lines']))
+            # Sanitization can expand escaped newlines/redaction labels; bound final output too.
+            encoded = body.encode('utf-8')
+            parts.append(encoded[:LIMIT].decode('utf-8', 'ignore').rstrip())
+            if block['truncated'] or len(encoded) > LIMIT:
+                parts.append('[EXCERPT TRUNCATED: 64 KiB block/line limit; omitted bytes are not reconstructed.]')
+        if self.stream_truncated:
+            parts.append('[INPUT LINE TRUNCATED for diagnostic parsing at 64 KiB; raw pass-through was unchanged.]')
+        return '\n'.join(parts) + '\n'
+
+capture = Capture()
+pending = bytearray()
+oversized = False
+for chunk in iter(lambda: sys.stdin.buffer.read(65536), b''):
+    sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    for index, part in enumerate(chunk.split(b'\n')):
+        if index:
+            capture.frame(bytes(pending), oversized)
+            pending.clear()
+            oversized = False
+        room = LIMIT - len(pending)
+        pending.extend(part[:room])
+        if len(part) > room:
+            oversized = capture.stream_truncated = True
+if pending or oversized:
+    capture.frame(bytes(pending), oversized)
+try:
+    with open(sys.argv[1], 'w', encoding='utf-8') as report:
+        report.write(capture.report(sys.argv[2]))
+except OSError:
+    print('Host Manager error excerpt could not be written.', file=sys.stderr)
+    sys.exit(1)
+LOGLIEFJE_HM_ERRORS_PY
+)" "$1" "$2"
+}
+# END HOST MANAGER ERROR CAPTURE
+
+# BEGIN LOGLIEFJE NVIDIA DIAGNOSTICS
+_ll_nvidia_diagnostics() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "NVIDIA diagnostic section unavailable: python3 missing."
+    return 0
+  fi
+  python3 - <<'LOGLIEFJE_NVIDIA_PY' || echo "NVIDIA diagnostic section incomplete."
+# LogLiefje bounded NVIDIA evidence
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import selectors
+import signal
+import subprocess
+import time
+
+CDI_LIMIT = 131072
+MAX_WRAPPERS = 8
+MAX_CDI_FILES = 32
+MAX_CDI_PATHS = 4096
+UTC = datetime.timezone.utc
+
+
+def sanitize(text):
+    text = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', text)
+    text = re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)',
+                  '[redacted private key]', text, flags=re.S)
+    lines = []
+    for line in text.splitlines():
+        if re.search(r'authorization|bearer\s+|(?:password|token|secret|private.?key|api.?key|signature|mnemonic|seed|cookie)\s*["\x27]?\s*[:=]', line, re.I):
+            line = '[redacted sensitive diagnostic line]'
+        lines.append(''.join(c for c in line if c == '\t' or 32 <= ord(c) < 127))
+    return '\n'.join(lines)
+
+
+def run_capture(argv, seconds=5, limit=65536):
+    """Bound merged stdout/stderr, kill the process group on deadline or byte cap."""
+    started = time.monotonic()
+    result = {'rc': None, 'out': '', 'timed_out': False, 'truncated': False}
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True, env=dict(os.environ, LC_ALL='C', TZ='UTC'))
+    except OSError as exc:
+        result.update(rc=127, out='unavailable: ' + type(exc).__name__ + ' (errno %s)' % exc.errno)
+        return result
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    collected = bytearray()
+    try:
+        while selector.get_map():
+            remaining = seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                result['timed_out'] = True
+                break
+            events = selector.select(min(remaining, .2))
+            for key, _ in events:
+                block = os.read(key.fileobj.fileno(), min(16384, limit + 1 - len(collected)))
+                if not block:
+                    selector.unregister(key.fileobj)
+                    continue
+                collected.extend(block)
+                if len(collected) > limit:
+                    result['truncated'] = True
+                    break
+            if result['truncated']:
+                break
+        if result['timed_out'] or result['truncated']:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            result['rc'] = proc.wait(timeout=max(.1, seconds - (time.monotonic() - started)))
+        except subprocess.TimeoutExpired:
+            result['timed_out'] = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            result['rc'] = proc.wait(timeout=1)
+    finally:
+        selector.close()
+        proc.stdout.close()
+    result['out'] = collected[:limit].decode('utf-8', 'replace')
+    return result
+
+
+def describe(label, result):
+    flags = ('; timeout' if result['timed_out'] else '') + ('; output truncated' if result['truncated'] else '')
+    return '%s [exit=%s%s]\n%s' % (label, result['rc'], flags, sanitize(result['out']) or '(no output)')
+
+
+def read_text(path, prefix=(), limit=CDI_LIMIT, seconds=5):
+    return run_capture(list(prefix) + ['head', '-c', str(limit + 1), '--', path], seconds=seconds, limit=limit + 1)
+
+
+def parse_cdi(text, filename):
+    """Extract local paths from NVIDIA JSON or generated block YAML; never evaluate YAML."""
+    problems, paths = [], set()
+    def add(value):
+        if not isinstance(value, str) or not value.startswith('/') or '\x00' in value or '\n' in value or len(value) > 4096:
+            problems.append('unsupported/non-absolute CDI path scalar')
+        else:
+            paths.add(value)
+    if filename.endswith('.json') or text.lstrip().startswith('{'):
+        try:
+            doc = json.loads(text)
+        except (ValueError, RecursionError):
+            return [], ['invalid CDI JSON']
+        if not isinstance(doc, dict) or doc.get('kind') != 'nvidia.com/gpu':
+            return [], ['not an NVIDIA GPU CDI spec; skipped']
+        def walk(value, depth=0):
+            if depth > 64:
+                problems.append('CDI nesting limit exceeded')
+                return
+            if isinstance(value, dict):
+                if 'hostPath' in value:
+                    add(value['hostPath'])
+                elif 'path' in value:
+                    add(value['path'])
+                for key, child in value.items():
+                    if key not in ('path', 'hostPath'):
+                        walk(child, depth + 1)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child, depth + 1)
+        walk(doc)
+    else:
+        if not re.search(r'^kind:\s*["\x27]?nvidia\.com/gpu["\x27]?\s*(?:#.*)?$', text, re.M):
+            return [], ['not a supported NVIDIA block YAML CDI spec; skipped']
+        objects = {}
+        def flush(depth):
+            for key in sorted([k for k in objects if k >= depth], reverse=True):
+                item = objects.pop(key)
+                add(item.get('hostPath', item.get('path')))
+        def scalar(value):
+            value = value.strip()
+            if value.startswith('"'):
+                try:
+                    decoded, end = json.JSONDecoder().raw_decode(value)
+                    if value[end:].strip() and not value[end:].lstrip().startswith('#'):
+                        raise ValueError()
+                    return decoded
+                except ValueError:
+                    raise ValueError('unsupported double-quoted CDI scalar')
+            if value.startswith("'"):
+                match = re.fullmatch(r"'((?:[^']|'')*)'\s*(?:#.*)?", value)
+                if not match:
+                    raise ValueError('unsupported single-quoted CDI scalar')
+                return match.group(1).replace("''", "'")
+            value = re.split(r'\s+#', value, maxsplit=1)[0].rstrip()
+            if not value or value[0] in '|>&*!{[':
+                raise ValueError('unsupported CDI YAML scalar')
+            return value
+        for number, line in enumerate(text.splitlines(), 1):
+            if '\t' in line[:len(line) - len(line.lstrip())]:
+                problems.append('line %d: tab-indented YAML unsupported' % number)
+                continue
+            match = re.match(r'^( *)(-\s+)?([A-Za-z][\w]*):\s*(.*?)\s*$', line)
+            if not match:
+                if re.search(r'\b(?:hostPath|path)\s*:', line) and not line.lstrip().startswith('#'):
+                    problems.append('line %d: unsupported inline/path YAML syntax' % number)
+                continue
+            indent, dash, key, value = match.groups()
+            depth = len(indent) + (2 if dash else 0)
+            flush(depth + 1)
+            if dash or (key == 'path' and depth in objects and 'path' in objects[depth]):
+                flush(depth)
+            if key in ('hostPath', 'path'):
+                try:
+                    objects.setdefault(depth, {})[key] = scalar(value)
+                except ValueError as exc:
+                    problems.append('line %d: %s' % (number, exc))
+        flush(0)
+    if len(paths) > MAX_CDI_PATHS:
+        problems.append('CDI path cap reached; remaining paths not checked')
+    return sorted(paths)[:MAX_CDI_PATHS], sorted(set(problems))
+
+
+CDI_LIST = r'''for d in /etc/cdi /run/cdi; do
+if [ ! -d "$d" ]; then printf 'DIRECTORY_UNAVAILABLE\t%s\n' "$d"; continue; fi
+if [ ! -r "$d" ] || [ ! -x "$d" ]; then printf 'DIRECTORY_PERMISSION\t%s\n' "$d"; continue; fi
+for p in "$d"/*.yaml "$d"/*.yml "$d"/*.json; do
+[ -e "$p" ] || [ -L "$p" ] || continue
+printf 'FILE\t%s\n' "$p"
+done
+done'''
+PATH_CHECK = r'''for p do
+if [ -e "$p" ]; then printf 'PRESENT\n';
+elif [ -L "$p" ]; then printf 'DANGLING_SYMLINK\n';
+else stat -- "$p" >/dev/null; s=$?; printf 'UNAVAILABLE:%s\n' "$s"; fi
+done'''
+SOCKET_CHECK = r'''p=/run/nvidia-persistenced/socket
+if [ -S "$p" ]; then printf 'UNIX_SOCKET_PRESENT\n';
+elif [ -e "$p" ]; then printf 'PRESENT_BUT_NOT_A_UNIX_SOCKET\n';
+else printf 'SOCKET_UNAVAILABLE\n'; fi
+stat -c 'type=%F mode=%a uid=%u gid=%g modified=%y' -- "$p"'''
+
+
+def cdi_report(prefix=()):
+    lines = []
+    deadline = time.monotonic() + 20
+    found = run_capture(list(prefix) + ['sh', '-c', CDI_LIST], limit=16384)
+    if found['rc'] != 0 or found['timed_out'] or found['truncated']:
+        lines.append(describe('CDI inventory incomplete', found))
+    files = []
+    for line in found['out'].splitlines():
+        if line.startswith('FILE\t'):
+            path = line.split('\t', 1)[1]
+            if re.fullmatch(r'/(?:etc|run)/cdi/[A-Za-z0-9_.-]+\.(?:yaml|yml|json)', path):
+                files.append(path)
+            else:
+                lines.append('CDI filename unsupported; skipped')
+        elif line.startswith('DIRECTORY_'):
+            lines.append(line.replace('\t', ': '))
+    files = sorted(set(files))
+    if len(files) > MAX_CDI_FILES:
+        lines.append('CDI file cap 32 reached; remaining files not checked')
+    all_paths = set()
+    for path in files[:MAX_CDI_FILES]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            lines.append('CDI scan time budget 20s reached; remaining specs/paths not checked')
+            break
+        content = read_text(path, prefix, seconds=min(5, remaining))
+        if content['rc'] != 0 or content['timed_out'] or len(content['out'].encode('utf-8')) > CDI_LIMIT:
+            lines.append('CDI %s unavailable/incomplete: exit=%s timeout=%s byte-limit=%s' %
+                         (path, content['rc'], content['timed_out'], len(content['out'].encode('utf-8')) > CDI_LIMIT))
+            continue
+        paths, problems = parse_cdi(content['out'], path)
+        lines.append('CDI %s: %d unique required paths%s' %
+                     (path, len(paths), '; ' + '; '.join(problems) if problems else ''))
+        all_paths.update(paths)
+    selected = sorted(all_paths)[:MAX_CDI_PATHS]
+    if len(all_paths) > MAX_CDI_PATHS:
+        lines.append('Combined CDI path cap 4096 reached; remaining paths not checked')
+    present, missing = 0, []
+    # Arguments carry literal paths; they are never interpolated into shell code.
+    for offset in range(0, len(selected), 128):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            lines.append('CDI scan time budget 20s reached; remaining paths not checked')
+            break
+        batch = selected[offset:offset + 128]
+        result = run_capture(list(prefix) + ['sh', '-c', PATH_CHECK, 'cdi-check'] + batch, seconds=min(5, remaining), limit=32768)
+        # stat errors are deliberately visible, but separate tagged statuses determine counts.
+        statuses = [x for x in result['out'].splitlines() if x in ('PRESENT', 'DANGLING_SYMLINK') or x.startswith('UNAVAILABLE:')]
+        if result['rc'] != 0 or result['timed_out'] or result['truncated'] or len(statuses) != len(batch):
+            lines.append(describe('CDI path checks incomplete', result))
+            continue
+        for path, status in zip(batch, statuses):
+            if status == 'PRESENT':
+                present += 1
+            else:
+                missing.append(path)
+                lines.append('CDI path %s: %s' % (path, status))
+        errors = [x for x in result['out'].splitlines() if x not in statuses]
+        if errors:
+            lines.append(sanitize('\n'.join(errors)))
+    lines.append('CDI required paths: %d selected; %d present; %d missing/unavailable; %d unchecked. Unparsed/omitted specs remain unverified. No spec regenerated.' %
+                 (len(selected), present, len(missing), len(selected) - present - len(missing)))
+    return '\n'.join(lines)
+
+
+def namespace_report(label, prefix=()):
+    lines = ['--- %s NVIDIA state ---' % label]
+    lines.append(describe('nvidia-smi (stdout and stderr)', run_capture(list(prefix) + ['nvidia-smi'], seconds=8, limit=32768)))
+    lines.append(describe('Persistence socket', run_capture(list(prefix) + ['sh', '-c', SOCKET_CHECK], limit=4096)))
+    lines.append(cdi_report(prefix))
+    return '\n'.join(lines)
+
+
+def package_history(text, cutoff):
+    """Keep dated NVIDIA APT transactions, not unrelated package history or arguments."""
+    records = []
+    for block in re.split(r'\n\s*\n', text):
+        start = re.search(r'^Start-Date:\s*(\d{4}-\d\d-\d\d)\s+(\d\d:\d\d:\d\d)', block, re.M)
+        if not start or start.group(1) < cutoff:
+            continue
+        packages = [line for line in block.splitlines()
+                    if re.match(r'^(?:Install|Upgrade|Remove|Purge|Downgrade):', line) and re.search(r'nvidia|libcuda', line, re.I)]
+        if not packages:
+            continue
+        # Only relevant package entries; strip unrelated transaction payload.
+        details = []
+        for line in packages:
+            action, rest = line.split(':', 1)
+            entries = re.findall(r'([^,()]+\([^)]*\))', rest)
+            relevant = [x.strip() for x in entries if re.search(r'nvidia|libcuda', x, re.I)]
+            details.append(action + ': ' + ', '.join(relevant))
+        command = re.search(r'^Commandline:\s*(.*)$', block, re.M)
+        attribution = 'unattended-upgrade' if command and re.search(r'(?:^|/)unattended-upgrade(?:\s|$)', command.group(1)) else 'manual/other or unrecorded command'
+        end = re.search(r'^End-Date:\s*(.*)$', block, re.M)
+        records.append('Start-Date: %s %s\nUpdate invoker: %s\n%s\n%s' %
+                       (start.group(1), start.group(2), attribution, '\n'.join(details),
+                        'End-Date: ' + end.group(1) if end else 'End-Date: unavailable'))
+    return records
+
+
+LOG_LIST = r'''for p in /var/log/apt/history.log /var/log/apt/history.log.[0-9]* /var/log/dpkg.log /var/log/dpkg.log.[0-9]*; do
+[ -f "$p" ] && printf '%s\n' "$p"
+done'''
+
+
+def update_report(cutoff):
+    deadline = time.monotonic() + 20
+    lines = ['--- NVIDIA package history (last 7 days, system-local log timestamps) ---']
+    listing = run_capture(['sh', '-c', LOG_LIST], limit=8192)
+    if listing['rc'] != 0:
+        lines.append(describe('Package history inventory', listing))
+    paths = [p for p in listing['out'].splitlines() if re.fullmatch(r'/var/log/(?:apt/history|dpkg)\.log(?:\.\d+(?:\.gz)?)?', p)]
+    paths = sorted(paths, key=lambda p: (p.split('.log')[0], 0 if p.endswith('.log') else int(p.split('.log.')[1].split('.')[0])))
+    if len(paths) > 24:
+        lines.append('Package history file cap 24 reached; older rotations not checked')
+    transactions, events = [], []
+    for path in paths[:24]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            lines.append('Package history scan time budget 20s reached; remaining files not checked')
+            break
+        result = run_capture(['gzip', '-cd', '--', path] if path.endswith('.gz') else ['cat', '--', path], seconds=min(5, remaining), limit=2097152)
+        if result['rc'] != 0 or result['timed_out'] or result['truncated']:
+            lines.append('History %s incomplete/unavailable: exit=%s timeout=%s truncated=%s' %
+                         (path, result['rc'], result['timed_out'], result['truncated']))
+        if '/apt/' in path:
+            transactions.extend((path, x) for x in package_history(result['out'], cutoff))
+        else:
+            for line in result['out'].splitlines():
+                if re.match(r'^\d{4}-\d\d-\d\d ', line) and line[:10] >= cutoff and re.search(r'nvidia|libcuda', line, re.I):
+                    events.append(path + ': ' + line)
+    if len(transactions) > 20 or len(events) > 120:
+        lines.append('History output capped to latest 20 APT transactions /120 dpkg NVIDIA events')
+    for path, block in sorted(transactions, key=lambda x: x[1])[-20:]:
+        lines.append(path + '\n' + sanitize(block))
+    lines.extend(sanitize(x) for x in sorted(events, key=lambda x: x.split(': ', 1)[-1])[-120:])
+    if not transactions and not events:
+        lines.append('No recent NVIDIA package events observed in readable selected files; this does not prove no update occurred.')
+    return '\n'.join(lines)
+
+
+def main():
+    now = datetime.datetime.now(UTC)
+    cutoff = (now - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
+    print('NVIDIA / persistence / CDI diagnostics | collected UTC=' + now.isoformat())
+    print('Read-only checks. No service restart, CDI generation, package update, module reload or GPU test workload.')
+    print(describe('Loaded NVIDIA kernel module', read_text('/proc/driver/nvidia/version', limit=4096)))
+    print(describe('Installed module for the running kernel', run_capture(['modinfo', '-F', 'version', 'nvidia'], limit=4096)))
+    print(describe('Installed NVIDIA packages', run_capture(['dpkg-query', '-W', '-f=${db:Status-Abbrev}\t${binary:Package}\t${Version}\n', '*nvidia*', '*libcuda*'], limit=32768)))
+    for service in ('nvidia-persistenced.service', 'nvidia-cdi-refresh.service'):
+        print(describe(service, run_capture(['systemctl', 'show', '--no-pager', service,
+              '--property=LoadState,ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp'], limit=8192)))
+    print(namespace_report('host'))
+    since = (now - datetime.timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S UTC')
+    for label, args in (
+        ('Persistence/CDI service history', ['journalctl', '--no-pager', '--utc', '--since', since, '-n', '160', '-o', 'short-iso-precise', '-u', 'nvidia-persistenced.service', '-u', 'nvidia-cdi-refresh.service']),
+        ('NVIDIA kernel mismatch/Xid history', ['journalctl', '--no-pager', '--utc', '--since', since, '_TRANSPORT=kernel', '-n', '120', '-o', 'short-iso-precise', '--grep=NVRM|nvidia.*(?:mismatch|Xid|fallen off)|API mismatch'])):
+        print(describe(label, run_capture(args, seconds=6, limit=32768)))
+    print(update_report(cutoff))
+    inventory = run_capture(['docker', 'ps', '--no-trunc', '--format', '{{.ID}}\t{{.Names}}\t{{.Image}}'], limit=32768)
+    if inventory['rc'] != 0 or inventory['timed_out'] or inventory['truncated']:
+        print(describe('NVIDIA wrapper inventory incomplete/unavailable', inventory))
+    wrappers = []
+    for line in inventory['out'].splitlines():
+        parts = line.split('\t')
+        if len(parts) != 3:
+            continue
+        ident, label, image = parts
+        if re.fullmatch(r'[a-f0-9]{64}', ident) and re.search(r'(?:^|/)nosana/podman(?::|@|$)', image):
+            wrappers.append((ident, sanitize(label)))
+    if len(wrappers) > MAX_WRAPPERS:
+        print('NVIDIA wrapper cap 8 reached; additional wrappers not checked.')
+    if not wrappers:
+        print('No running Docker-wrapped Nosana Podman instances found. Native/standalone node discovery is not included; host checks above still apply.')
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [(label, pool.submit(namespace_report, label, ['docker', 'exec', ident]))
+                   for ident, label in wrappers[:MAX_WRAPPERS]]
+        for label, future in futures:
+            try:
+                print(future.result())
+            except Exception as exc:
+                print('Wrapper %s NVIDIA checks incomplete: %s' % (label, type(exc).__name__))
+
+
+if __name__ == '__main__':
+    main()
+LOGLIEFJE_NVIDIA_PY
+}
+# END LOGLIEFJE NVIDIA DIAGNOSTICS
 
 # BEGIN LOGLIEFJE CONTAINER NETWORK REPORT
 # Print the compact probe snapshot. The report's full FRPC log section is collected separately.
@@ -1408,8 +1994,10 @@ report_work=$(mktemp -d) || { echo "Cannot create diagnostic scratch directory" 
 trap 'rm -rf -- "$report_work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+printf '\n========================================================================\nPRIORITY DRIVER AND HOST MANAGER DIAGNOSTICS\n========================================================================\n' > "$report_work/priority.txt"
 # Capture reachability before scanning large logs or measuring host bandwidth.
 _ll_container_network_report > "$report_work/network.txt"
+_ll_nvidia_diagnostics >> "$report_work/priority.txt"
 _ll_write_retained_frpc_logs "$report_work/frpc.log" >> "$report_work/network.txt"
 log_cutoff=""
 if [ "$FULL_LOGS" = false ]; then
@@ -1432,8 +2020,27 @@ if [ "$NUM_LOG_CONTAINERS" -gt 0 ]; then
     _pass=$((_pass + 1))
     printf "  scanning %s (%d/%d)...\r" "$_label" "$_pass" "$NUM_LOG_CONTAINERS"
     _tmplog="$report_work/node-$_pass.log"
-    docker exec "$_outer" cat "$_logpath" 2>/dev/null | _clean_docker_log | _dedup_consecutive > "$_tmplog"
-    _read_status=${PIPESTATUS[0]}
+    if (( _pass <= 32 )); then
+      docker exec "$_outer" cat "$_logpath" 2>/dev/null | \
+        _ll_capture_host_manager_errors "$report_work/hm-error-$_pass.txt" "$_outer/$_inner" | \
+        _clean_docker_log | _dedup_consecutive > "$_tmplog"
+      _scan_status=("${PIPESTATUS[@]}")
+      _read_status=${_scan_status[0]}
+      printf '\n' >> "$report_work/priority.txt"
+      if [[ -f "$report_work/hm-error-$_pass.txt" ]]; then
+        cat "$report_work/hm-error-$_pass.txt" >> "$report_work/priority.txt"
+      fi
+      if (( _scan_status[1] != 0 || _read_status != 0 )); then
+        printf 'Host Manager excerpt may be incomplete: raw read exit=%s, capture exit=%s.\n' \
+          "$_read_status" "${_scan_status[1]}" >> "$report_work/priority.txt"
+      fi
+    else
+      docker exec "$_outer" cat "$_logpath" 2>/dev/null | _clean_docker_log | _dedup_consecutive > "$_tmplog"
+      _read_status=${PIPESTATUS[0]}
+      if (( _pass == 33 )); then
+        printf '\nHost Manager priority capture cap32 reached; further nodes retain ordinary log coverage only.\n' >> "$report_work/priority.txt"
+      fi
+    fi
     QUALIFICATION_REPORTS[$_pair]="$report_work/qualification-$_pass.txt"
     if ! _qualification_report "$_tmplog" "$log_cutoff" > "${QUALIFICATION_REPORTS[$_pair]}"; then
       printf '%s\n' 'First observed target: unavailable' 'Last observed target: unavailable' \
@@ -2102,7 +2709,7 @@ perl -CSDA -pi -e '
   s/\x{2026}/.../g;        # …
   s/\x{00B0}/deg/g;        # °
   s/[^\x09\x0A\x0D\x20-\x7E]//g;  # strip anything else non-ASCII
-' mylog.txt
+' mylog.txt "$report_work/priority.txt"
 
 # Line-based allocations are estimates. Enforce the byte limit on the final
 # ASCII report, preserving the summary and most recent tail if it overflows.
@@ -2120,7 +2727,21 @@ _limit_report_bytes() {
     tail -c "$((available-front))" -- "$file"
   } > "$scratch" && cat "$scratch" > "$file"
 }
-if ! _limit_report_bytes mylog.txt "$MAX_FILE_BYTES" "$report_work/limited.txt"; then
+
+# Reserve the collected diagnostics before applying the ordinary-log budget.
+# Extremely small caller limits remain explicit; normal reports have a 1 GiB cap.
+_ll_finalize_report() {
+  local file=$1 priority=$2 limit=$3 scratch=$4 size
+  size=$(stat -c %s -- "$priority") || return 1
+  (( limit > 256 )) || return 1
+  if (( size > limit - 256 )); then
+    _limit_report_bytes "$priority" "$((limit - 256))" "$scratch.priority" || return 1
+    size=$(stat -c %s -- "$priority") || return 1
+  fi
+  _limit_report_bytes "$file" "$((limit - size))" "$scratch" || return 1
+  cat -- "$priority" >> "$file"
+}
+if ! _ll_finalize_report mylog.txt "$report_work/priority.txt" "$MAX_FILE_BYTES" "$report_work/limited.txt"; then
   echo "Could not apply the report size limit." >&2
   exit 1
 fi

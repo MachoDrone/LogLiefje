@@ -53,6 +53,16 @@ if [[ "$1" == -c && "$2" == *'# LogLiefje bounded Host Manager resolver'* ]]; th
     echo '{"addresses":["192.0.2.51"],"error":[],"ms":2}'
     exit 0
 fi
+if [[ "$1" == - ]]; then
+    payload=$(/usr/bin/cat)
+    if [[ "$payload" == *'# LogLiefje bounded NVIDIA evidence'* ]]; then
+        echo 'NVIDIA / persistence / CDI diagnostics | fixture integration result'
+        echo 'Loaded driver: 595.99.02; installed module: 595.112.07'
+        echo 'Persistence socket: SOCKET_UNAVAILABLE'
+        exit 0
+    fi
+    exec ''' + str(shutil.which("python3")) + ''' - <<< "$payload"
+fi
 exec ''' + str(shutil.which("python3")) + ' "$@"')
         # Map hardware/system-file arguments to fixtures instead of host data.
         for name in ("awk", "cat", "grep", "ls", "od"):
@@ -103,6 +113,12 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         old, recent = stamp(5), stamp(0)
         startup = [f"Wallet: {WALLET}"] + [f"Startup line {i}" for i in range(35)]
         log = lines(old, startup + ["HISTORICAL-ONLY-FIXTURE"])
+        log += lines(recent, [
+            'ERROR', 'Timestamp: ' + recent,
+            'Message: Error requesting market: <html><title>403 Forbidden</title>'
+            + 'x' * 700 + 'END-COMPLETE-403-HTML</html>',
+            'Node will restart in 60 seconds.',
+        ])
         if padding:
             log += lines(recent, (f"Progress {i:05d} " + "x" * 275 for i in range(padding)))
         log += lines(recent, [
@@ -142,7 +158,7 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
         self.assertTrue(report.isascii(), "final report should be ASCII")
         self.assertTrue(b"\0" not in report, "binary NUL in report")
         expected = [
-            b"log collector v0.00.93",
+            b"log collector v0.00.94",
             b"FRPC-EARLIEST-RETAINED",
             b"FRPC-FIXTURE-EVIDENCE",
             b"RECENT-FIXTURE",
@@ -174,6 +190,8 @@ exec /usr/bin/cat "$FIXTURE_SOURCE"''')
             self.assertIn(b"UND_ERR_CONNECT_TIMEOUT", report)
             self.assertIn(b"HTTP=404", report)
             self.assertIn(b"Node=v22.21.1 Undici=6.22.0", report)
+            self.assertIn(b"END-COMPLETE-403-HTML", report)
+            self.assertIn(b"Loaded driver: 595.99.02; installed module: 595.112.07", report)
             samples = next((int(flag.split("=", 1)[1]) for flag in flags
                             if flag.startswith("--network-samples=")), 6)
             self.assertEqual(probe_order.count("host-manager-node"), samples)

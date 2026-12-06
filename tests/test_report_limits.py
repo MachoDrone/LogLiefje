@@ -15,6 +15,42 @@ def collector_function(name):
 
 
 class ReportTests(unittest.TestCase):
+    def test_priority_diagnostics_survive_general_log_trimming(self):
+        code = '\n'.join(collector_function(n) for n in ('_limit_report_bytes', '_ll_finalize_report'))
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory, 'report')
+            priority = Path(directory, 'priority')
+            report.write_bytes(b'begin report\n' + b'ordinary logs\n' * 10000 + b'end report\n')
+            required = (b'PRIORITY NVIDIA: loaded 595.99.02 installed 595.112.07\n'
+                        b'Wallet: FxYYXoDZb8yLSk161vHxos161saZ5hMVxuxB9WSCiXYK\n'
+                        b'2026-12-06T11:44:19Z Error requesting market: 403 Forbidden\n'
+                        + b'complete diagnostic body\n' * 20)
+            priority.write_bytes(required)
+            subprocess.run(['bash', '-c', code + '\n_ll_finalize_report "$1" "$2" "$3" "$4"',
+                            'test', str(report), str(priority), '2048', str(Path(directory, 'scratch'))],
+                           check=True)
+            result = report.read_bytes()
+            self.assertEqual(len(result), 2048)
+            self.assertTrue(result.endswith(required))
+            self.assertIn(b'begin report\n', result)
+            self.assertIn(b'end report\n', result)
+            self.assertIn(b'byte limit reached', result)
+
+    def test_oversized_priority_is_bounded_and_omission_is_labeled(self):
+        code = '\n'.join(collector_function(n) for n in ('_limit_report_bytes', '_ll_finalize_report'))
+        with tempfile.TemporaryDirectory() as directory:
+            report, priority = Path(directory, 'report'), Path(directory, 'priority')
+            report.write_bytes(b'header\n')
+            priority.write_bytes(b'priority-start\n' + b'evidence\n'*1000 + b'priority-end\n')
+            subprocess.run(['bash', '-c', code + '\n_ll_finalize_report "$1" "$2" "$3" "$4"',
+                            'test', str(report), str(priority), '1024', str(Path(directory, 'scratch'))],
+                           check=True)
+            result = report.read_bytes()
+            self.assertLessEqual(len(result), 1024)
+            self.assertIn(b'byte limit reached', result)
+            self.assertIn(b'priority-start', result)
+            self.assertIn(b'priority-end', result)
+
     def test_size_limit_preserves_ends_and_labels_any_omission(self):
         original = b"begin report\n" + b"fixture data\n" * 300 + b"end report\n"
         with tempfile.TemporaryDirectory() as directory:
